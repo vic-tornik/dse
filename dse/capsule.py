@@ -23,10 +23,18 @@ def transform(version):
 
 
 def seal(source: Path, store: Path, keys, namespace="default", object_id=None):
+    obj = dcf.identifier(object_id, 7) if object_id is not None else dcf.uuid7()
+    with source.open("rb") as stream:
+        return seal_blocks(iter(lambda: stream.read(dcf.CHUNK_BYTES), b""), store, keys,
+                           namespace, obj, dcf.uuid7())
+
+
+def seal_blocks(blocks, store, keys, namespace, obj, version, *, upload_id=None):
+    """Seal an iterable of fixed-size plaintext chunks into one immutable DCF version."""
+    dcf.identifier(obj, 7)
+    dcf.identifier(version, 7)
     if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,62}", namespace):
         raise ValueError("Invalid namespace")
-    obj = dcf.identifier(object_id, 7) if object_id is not None else dcf.uuid7()
-    version = dcf.uuid7()
     dek = AESGCM.generate_key(bit_length=256)
     cipher = AESGCM(dek)
     prefix = os.urandom(4)
@@ -38,20 +46,21 @@ def seal(source: Path, store: Path, keys, namespace="default", object_id=None):
         chunks = LocalChunks(chunks_dir)
         rows, leaves = [], []
         offset = 0
-        with source.open("rb") as stream:
-            while block := stream.read(dcf.CHUNK_BYTES):
-                i = len(rows)
-                if i >= dcf.MAX_CHUNKS:
-                    raise ValueError("Input exceeds the local profile limit")
-                nonce = prefix + i.to_bytes(8, "big")
-                body = cipher.encrypt(nonce, block, dcf.aad(keys.tenant, obj, version, i, len(block)))
-                sha = chunks.put(i, body)
-                item_leaf = dcf.leaf(i, sha)
-                leaves.append(item_leaf)
-                rows.append({"index": i, "logical_offset": str(offset), "plaintext_bytes": len(block),
-                             "stored_bytes": len(body), "nonce": dcf.enc(nonce),
-                             "ciphertext_sha256": dcf.enc(sha), "ciphertext_leaf": dcf.enc(item_leaf)})
-                offset += len(block)
+        for block in blocks:
+            i = len(rows)
+            if not 0 < len(block) <= dcf.CHUNK_BYTES or offset != i * dcf.CHUNK_BYTES:
+                raise dcf.InvalidData("Invalid plaintext chunk boundary")
+            if i >= dcf.MAX_CHUNKS:
+                raise ValueError("Input exceeds the local profile limit")
+            nonce = prefix + i.to_bytes(8, "big")
+            body = cipher.encrypt(nonce, block, dcf.aad(keys.tenant, obj, version, i, len(block)))
+            sha = chunks.put(i, body)
+            item_leaf = dcf.leaf(i, sha)
+            leaves.append(item_leaf)
+            rows.append({"index": i, "logical_offset": str(offset), "plaintext_bytes": len(block),
+                         "stored_bytes": len(body), "nonce": dcf.enc(nonce),
+                         "ciphertext_sha256": dcf.enc(sha), "ciphertext_leaf": dcf.enc(item_leaf)})
+            offset += len(block)
         wrapped = aes_key_wrap(keys.kek, dek)
         manifest = {
             "dcf": "1.0", "tenant_ref": keys.tenant, "namespace": namespace, "object_id": obj,
@@ -59,7 +68,8 @@ def seal(source: Path, store: Path, keys, namespace="default", object_id=None):
                 "content_type": "application/octet-stream", "logical_size": str(offset)},
             "transform": transform(version), "chunks": rows, "integrity": {
                 "hash_algorithm": "SHA-256", "ciphertext_merkle_root": dcf.enc(dcf.merkle(leaves))},
-            "extensions": {}, "critical": [],
+            "extensions": {"dse.upload_id": dcf.identifier(upload_id, 7)} if upload_id else {},
+            "critical": [],
         }
         signature = keys.signer.sign(dcf.signed_bytes(manifest))
         manifest["signatures"] = [{"suite": "Ed25519", "key_id": keys.signer_id,
