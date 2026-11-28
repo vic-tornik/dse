@@ -29,6 +29,7 @@ class Settings:
     principals: tuple[Principal, ...]
     max_upload_bytes: int = 64 * 1024 * 1024
     max_active_transfers: int = 2
+    replica_roots: tuple[Path, ...] = ()
 
     @classmethod
     def load(cls, path):
@@ -71,7 +72,16 @@ class Settings:
         temporary = (base / data["temporary"]).resolve()
         if store == temporary or store in temporary.parents or temporary in store.parents:
             raise ValueError("Ciphertext and temporary directories must be separate")
-        return cls(store, temporary, tuple(principals), limit, active)
+        replicas = data.get("replica_roots", [])
+        if not isinstance(replicas, list) or any(not isinstance(r, str) for r in replicas):
+            raise ValueError("Replica roots must be an array of paths")
+        replicas = tuple((base / r).resolve() for r in replicas)
+        roots = (store, temporary, *replicas)
+        for index, root in enumerate(roots):
+            if any(root == other or root in other.parents or other in root.parents
+                   for other in roots[index + 1:]):
+                raise ValueError("Storage roots must be separate")
+        return cls(store, temporary, tuple(principals), limit, active, replicas)
 
     def authenticate(self, token):
         digest = hashlib.sha256(token.encode()).hexdigest()

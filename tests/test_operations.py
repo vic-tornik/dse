@@ -20,7 +20,7 @@ from dse.worker import process_one
 
 @unittest.skipUnless(os.environ.get("DSE_TEST_ADMIN_DSN") and importlib.util.find_spec("fastapi"),
                      "requires PostgreSQL and the api/test extras")
-class DurableOperationTests(unittest.TestCase):
+class OperationFixture(unittest.TestCase):
     def setUp(self):
         import psycopg
         from psycopg import sql
@@ -67,6 +67,7 @@ class DurableOperationTests(unittest.TestCase):
         self.admin.execute("UPDATE dse.operations SET lease_until=clock_timestamp()-interval '1 second' "
                            "WHERE tenant_id=%s AND id=%s", (self.principal.keyring.tenant, operation_id))
 
+class DurableOperationTests(OperationFixture):
     def test_api_replay_restart_and_worker_entrypoint(self):
         from fastapi.testclient import TestClient
         from dse.api import create_app

@@ -4,7 +4,7 @@ import os
 import sys
 import time
 
-from . import capsule, catalog, dcf, operations
+from . import capsule, catalog, dcf, operations, uploads
 from .access import Settings
 
 
@@ -46,6 +46,10 @@ def main(argv=None):
             for principal in settings.principals:
                 try:
                     if process_one(settings, principal, args.lease_seconds):
+                        worked = True
+                        if args.once:
+                            return 0
+                    if uploads.process_one(settings, principal):
                         worked = True
                         if args.once:
                             return 0

@@ -1,4 +1,5 @@
 """Promote an already published, verified capsule in a single Atlas transaction."""
+from contextlib import contextmanager
 import os
 
 from . import capsule, dcf
@@ -16,17 +17,21 @@ class LeaseLost(ValueError):
     pass
 
 
-def _query(sql, params, *, dsn=None):
+class SessionLimit(ValueError):
+    pass
+
+
+@contextmanager
+def database_errors():
     try:
         import psycopg
     except ImportError as exc:
         raise ValueError('Install the catalog extra with pip install -e ".[catalog]"') from exc
     try:
-        # Empty conninfo uses libpq PG* variables, password files and service definitions.
-        with psycopg.connect(dsn if dsn is not None else os.environ.get("DSE_DATABASE_URL", ""),
-                             connect_timeout=5, options="-c statement_timeout=15000 -c lock_timeout=5000") as conn:
-            return conn.execute(sql, params).fetchone()[0]
+        yield psycopg
     except psycopg.Error as exc:
+        if exc.sqlstate == "DS005":
+            raise SessionLimit("Active session limit reached") from exc
         if exc.sqlstate == "DS003":
             raise IdempotencyConflict("Idempotency key reused with different inputs") from exc
         if exc.sqlstate == "DS004":
@@ -37,6 +42,20 @@ def _query(sql, params, *, dsn=None):
             raise ValueError(exc.diag.message_primary) from exc
         raise ValueError(f"Catalog operation failed ({exc.sqlstate or 'connection error'}). "
                          "Check the PostgreSQL connection, migrations and login.") from exc
+
+
+@contextmanager
+def connection(dsn=None):
+    with database_errors() as psycopg:
+        # Empty conninfo uses libpq PG* variables, password files and service definitions.
+        with psycopg.connect(dsn if dsn is not None else os.environ.get("DSE_DATABASE_URL", ""),
+                             connect_timeout=5, options="-c statement_timeout=15000 -c lock_timeout=5000") as conn:
+            yield conn
+
+
+def _query(sql, params, *, dsn=None):
+    with connection(dsn) as conn:
+        return conn.execute(sql, params).fetchone()[0]
 
 
 def head(keys, object_id, *, dsn=None):

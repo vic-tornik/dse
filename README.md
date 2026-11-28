@@ -1,12 +1,165 @@
-# DSE Foundation 0.4.0
+# DSE Foundation 0.8.0
 
 DSE seals a binary file into an encrypted local capsule. The optional PostgreSQL catalog (Atlas) records which version is current. A local operator can restore any sealed version by ID. Existing 0.1.0 capsules can be committed directly.
 
 Version 0.3.0 adds a FastAPI service with scoped application credentials, authenticated uploads, conditional version commits, metadata reads, and verified downloads.
 
+## Resumable uploads
+
+Version 0.8.0 lets a client upload fixed-size chunks in any order, reconnect, and send only missing chunks. The API acknowledges a chunk after PostgreSQL commits its authenticated ciphertext. A separate worker streams the staged chunks into a DCF capsule on the storage host. The original seal and commit routes are still available.
+
+**Upgrade from 0.7.x.** Apply migration 008 once as the database administrator before starting the updated API and worker. Preserve the existing database volume, store and keyring. From the new release directory with Compose running:
+
+```bash
+docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse < migrations/008_uploads.sql
+```
+
+For PowerShell, use `Get-Content -Raw migrations/008_uploads.sql | docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse`. A fresh Compose volume applies migrations 001 through 008 automatically. Run the API and `python -m dse.worker` with the same configuration, keyring and absolute storage path.
+
+| Request | Behavior |
+|---|---|
+| `POST /v1/uploads?total_bytes=N` | Supply a stable UUIDv7 `Idempotency-Key`, optional hexadecimal `Upload-SHA256`, and `If-None-Match: *` for a new object. Optional `namespace` defaults to `default`. The response includes session, object and version IDs and a session URL in `Location`. |
+| `POST /v1/uploads?total_bytes=N&object_id=ID` | Supply the same creation headers except use `If-Match: "parent-version-uuid"`. Publication checks the original parent even after a worker restart. |
+| `GET /v1/uploads/ID` | Returns state, total bytes, chunk count, indices currently staged, attempts, error code and committed ordinal. The session belongs to the creating application principal. |
+| `PUT /v1/uploads/ID/chunks/INDEX` | Send octet-stream bytes. Indices start at zero. Each chunk is exactly 4 MiB except the final chunk. Matching retries while open return 204. Conflicting bytes at an accepted index return 409. Empty objects have zero chunks. |
+| `POST /v1/uploads/ID/complete` | Missing chunks return 409. A complete upload enters READY and returns 202. Poll the session for COMMITTED or FAILED. Repeating completion returns its current state. |
+| `DELETE /v1/uploads/ID` | Cancels an OPEN session and releases its staging rows. Repeated cancellation is safe. |
+
+**Try a resumable transfer.** Install the API and test extras from the setup below. Set `DSE_API_TOKEN` as in the authentication example. Generate a request key once with `python -c "from dse.dcf import uuid7; print(uuid7())"` and set `DSE_UPLOAD_KEY` to that value. Keep the key with the input file until publication succeeds. Run the following Python example again with the same file and key after an interruption.
+
+```python
+import hashlib
+import os
+from pathlib import Path
+import httpx
+
+source = Path("README.md")
+chunk_bytes = 4 * 1024 * 1024
+with source.open("rb") as stream:
+    checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+headers = {"Authorization": "Bearer " + os.environ["DSE_API_TOKEN"]}
+with httpx.Client(base_url="http://127.0.0.1:8000", headers=headers, timeout=60) as api:
+    response = api.post("/v1/uploads", params={"total_bytes": source.stat().st_size},
+                        headers={"Idempotency-Key": os.environ["DSE_UPLOAD_KEY"],
+                                 "If-None-Match": "*", "Upload-SHA256": checksum})
+    response.raise_for_status()
+    url, session = response.headers["location"], response.json()
+    if session["state"] == "OPEN":
+        received = set(session["received"])
+        with source.open("rb") as stream:
+            for index in range(session["chunk_count"]):
+                if index in received:
+                    continue
+                stream.seek(index * chunk_bytes)
+                api.put(f"{url}/chunks/{index}", content=stream.read(chunk_bytes),
+                        headers={"Content-Type": "application/octet-stream"}).raise_for_status()
+        api.post(url + "/complete").raise_for_status()
+    status = api.get(url)
+    status.raise_for_status()
+    print(url, status.json())
+```
+
+A COMMITTED status includes the IDs for the existing version content and verify routes. CHECKSUM_MISMATCH means the assembled bytes differed from the digest supplied at creation. VERSION_CONFLICT means another commit changed the parent. Both end the session. Use a new key for a corrected upload.
+
+**Capacity and recovery.** The default per-upload cap is 64 MiB. Each principal can have eight OPEN or READY sessions. PostgreSQL stores encrypted staging data, so budget for active uploads, WAL and backups as well as the final filesystem copy. The service deletes staging rows on commit, cancellation or terminal failure. PostgreSQL manages space reuse through vacuum. Abandoned OPEN sessions require explicit cancellation. Keep the tenant keyring available throughout a session.
+
+The worker holds a session row lock during verification and commit. Other workers skip the locked session. If the process exits, PostgreSQL rolls back and releases the lock when its connection closes. A retry can adopt a fully verified capsule whose signed manifest identifies the same session. The version, head, outbox event, session receipt and staging cleanup commit together. Recoverable storage errors back off and can be retried up to five attempts. An OS crash can leave filesystem staging directories, and a stale parent can leave a sealed candidate. The inventory command reports these for operator review.
+
+## Repair a damaged primary
+
+Version 0.7.0 adds on-demand primary repair from an approved, registered local replica. Apply migration 007 once to a 0.6.x catalog. Fresh volumes apply migrations 001 through 008.
+
+```powershell
+docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse -f /docker-entrypoint-initdb.d/007_repairs.sql
+$repairId = & $python -c "from dse.dcf import uuid7; print(uuid7())"
+& $python -m dse.repair --principal local-app --object $upload.object_id --version $upload.version_id --repair-id $repairId
+```
+
+Use the same DSE_API_CONFIG, database environment, approved replica roots and keyrings as the API. The configured identity needs read and write permission for the namespace. Keep the repair ID and reuse the identical command after interruption or a database recording failure.
+
+Repair first verifies a replica against the committed manifest, then copies and verifies a private staging capsule. It preserves damaged files under the tenant store's .repair-{repair_id}/originals directory before replacing primary files. File replacements are atomic on the local filesystem. A process lock serializes repairs for a version and prevents concurrent reuse of a repair ID. The OS releases the lock when its owning process exits.
+
+The journal records planned changes and completion. A retry finishes missing replacements and checks the complete primary before recording success. A completed repair ID can be replayed while the primary still verifies. If later damage occurs, use a new repair ID. Reusing an ID for another version or identity fails. A missing primary directory can be reconstructed.
+
+The result includes PRIMARY_VERIFIED and repaired_files, counting the journal's files requiring replacement. PostgreSQL retains an idempotent repair event. A final verification failure prevents successful completion. If every approved replica is unhealthy, repair stops before replacing primary files.
+
+Concurrent downloads can use the existing replica fallback while repair is incomplete. Object/version identity, catalog heads and ciphertext format stay stable throughout repair. Verification observations are historical records, so run verification again to obtain a new primary-health observation after repair.
+
+Retain the evidence and journals until an operator has reviewed them. Inventory labels these directories REPAIR_EVIDENCE. Crashes can leave staging files. Evidence preservation and staging require additional disk space. Structural directory damage and symbolic links require operator intervention. This milestone exposes a local operator CLI, with automatic repair scheduling and an API repair workflow still pending. Windows power-loss durability is unqualified.
+
+## Verified local replicas and download fallback
+
+Version 0.6.0 adds approved local replica roots, verified ciphertext copying and API download fallback. Apply migration 006 once to a 0.5.x catalog. Fresh volumes apply migrations 001 through 008.
+
+```powershell
+docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse -f /docker-entrypoint-initdb.d/006_replicas.sql
+```
+
+Add replica_roots to the API configuration. Paths resolve relative to the configuration file, following the same rules as store and temporary.
+
+```json
+{
+  "replica_roots": ["replica-disk"]
+}
+```
+
+Merge that member into the existing configuration containing store, temporary and principals, then restart the API. Each root must be separate from the primary store, temporary directory and other replica roots. Put a root on a separately mounted disk when protection against primary-disk failure is needed. Two directories on one disk share that disk's failure risk.
+
+After committing a version, copy it to an approved destination with the same application identity and environment used by the API.
+
+```powershell
+& $python -m dse.replicas --principal local-app --object $upload.object_id --version $upload.version_id --destination .dse-demo/replica-disk
+```
+
+The command requires read and write permission for the namespace. It copies the signed manifest, wrapped-key envelope and encrypted chunks. It preserves the object/version IDs, manifest bytes and ciphertext bytes. The development keyring is excluded. Copies are staged, verified in full, flushed, then published and registered in PostgreSQL.
+
+Repeating the command verifies the existing destination and refreshes its registration. An unhealthy existing destination is rejected. If publication succeeded but database registration failed, retrying verifies and registers the published copy. Interruption can leave a .replica-stage- directory, which inventory reports as staging.
+
+Downloads first try the catalog's primary placement on this server, then registered replicas under currently approved roots. Every candidate is checked against the catalog manifest digest, signature and authenticated ciphertext before plaintext is served. Removing a root from replica_roots and restarting the API excludes it from fallback even if the database registration exists. Registering a path in PostgreSQL alone does not approve that filesystem location.
+
+Primary verification and reconciliation continue reporting primary health. A working fallback copy does not turn a missing primary into VERIFIED. Replica health scheduling, external storage adapters and independent-host replication are later work. On-demand primary repair is available through the operator CLI. Replica roots use the same server-held keys and host permissions as the primary store.
+
+## Verify and reconcile local storage
+
+Version 0.5.0 adds on-demand reconciliation and persisted verification evidence. Apply migration 005 once to a 0.4.x catalog. Fresh Compose volumes apply migrations 001 through 008.
+
+```powershell
+docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse -f /docker-entrypoint-initdb.d/005_verification.sql
+```
+
+Using the API configuration and database environment described below, check committed versions accessible to one configured application identity.
+
+```powershell
+& $python -m dse.reconcile --principal local-app --max-versions 1000 --inventory
+```
+
+The command emits newline-delimited JSON. Each committed version produces a verification observation, persisted in dse.verification_events. The final scan summary gives the checked count and a cursor. When truncated is true, continue with --after-object and --after-version from that summary. The page order uses the object/version UUID pair. Only namespaces permitted for read access are selected.
+
+| State | Observation |
+|---|---|
+| VERIFIED | Local signature, catalog manifest digest, ciphertext hashes and AEAD checks passed |
+| MISSING | A required manifest, envelope or ciphertext file was absent |
+| CORRUPT | The capsule failed parsing, signature, catalog-digest or cryptographic checks |
+| UNAVAILABLE | The catalog placement belongs to another storage root, or local I/O failed |
+
+The CLI returns 0 when all checked committed versions verify, 2 when any checked committed version is unhealthy, and 1 when configuration, permissions or catalog access prevents completion. A truncated scan only describes the checked portion. Store observations and cursors when running successive batches.
+
+The optional inventory inspects up to 1000 entries in the tenant's local store. STAGING_DIRECTORY identifies a staging directory that may still be active. UNCOMMITTED_AT_CHECK identifies a signed candidate with no catalog commit at lookup time. UNRECOGNIZED_DIRECTORY identifies a directory whose identity could not be verified. These findings are advisory and do not change the CLI's health exit code. The inventory summary reports truncation.
+
+Use the authenticated API to verify one committed version.
+
+```powershell
+$check = Invoke-RestMethod "$versionUrl/verify" -Method Post -Headers $auth
+$check
+```
+
+This endpoint requires read permission for the version's namespace and uses the API transfer limit. It returns HTTP 200 with the observation state, including MISSING or CORRUPT, plus an event ID. An unknown version returns 404. Failure to record the observation returns a storage error.
+
+Reconciliation preserves payloads, version heads and queued operations. It records observations and leaves repair decisions to the operator. The observations reflect the files and configured keys at check time. Concurrent commits can appear in a later scan. Full re-scans are needed to cover versions committed behind a prior cursor. There is no automatic deletion, replica repair or recurring verification scheduler in this milestone.
+
 ## Durable commit operations
 
-Version 0.4.0 adds a PostgreSQL commit queue, expiring worker leases, bounded retries, operation status and a transactional event outbox. Existing 0.3.x databases need migration 004 once. Fresh Compose volumes apply migrations 001 through 004.
+Version 0.4.0 adds a PostgreSQL commit queue, expiring worker leases, bounded retries, operation status and a transactional event outbox. Existing 0.3.x databases need migrations 004 through 008 once in numerical order.
 
 ```powershell
 docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse -f /docker-entrypoint-initdb.d/004_operations.sql
@@ -45,11 +198,11 @@ The worker reloads configuration between polling passes and checks current write
 
 The outbox records new version commits after migration 004, including synchronous CLI/API commits. Historical versions receive no backfill. External event delivery and consumer checkpoints are a later milestone.
 
-Durability here covers committing an already sealed local capsule. Raw upload reception, orphan cleanup, replica repair and a single-request resumable upload remain further work. Keep workers on the same storage host with the same absolute ciphertext path as the API. Set the lease long enough for full capsule verification on that host.
+This queue commits already sealed local capsules. The upload-session workflow above also covers interrupted chunk reception and finalization. Keep workers on the same storage host with the same absolute ciphertext path as the API. Set the lease long enough for full capsule verification on that host.
 
 ## Run the authenticated local API
 
-Complete the keyring and PostgreSQL provisioning steps below first. A fresh database applies migrations 001 through 004. For an existing database, apply each missing migration once in numerical order.
+Complete the keyring and PostgreSQL provisioning steps below first. A fresh database applies migrations 001 through 008. For an existing database, apply each missing migration once in numerical order.
 
 ```powershell
 $python = '.\.venv\Scripts\python.exe'
@@ -99,7 +252,7 @@ Invoke-WebRequest "$versionUrl/content" -Headers $auth -OutFile .dse-demo/api-re
 (Get-FileHash README.md).Hash -eq (Get-FileHash .dse-demo/api-restored.md).Hash
 ```
 
-The upload response has state SEALED. Persist its object_id and version_id before committing. The synchronous commit response has state COMMITTED and a strong ETag containing the version UUID. Repeat the identical commit and precondition after a lost response to receive the original ordinal. A new POST upload creates another sealed object. Raw upload retries and orphan reconciliation are future milestones.
+The upload response has state SEALED. Persist its object_id and version_id before committing. The synchronous commit response has state COMMITTED and a strong ETag containing the version UUID. Repeat the identical commit and precondition after a lost response to receive the original ordinal. A new POST upload creates another sealed object. For resumable transfers, use the upload-session routes above.
 
 For an update, PUT raw bytes to /v1/objects/{object_id}. Then commit the returned candidate using If-Match set to the previous quoted version UUID. Two candidates using the same parent produce one successful commit and one HTTP 412. A missing precondition returns 428. A download can only resolve a committed version through the authenticated tenant's catalog binding. Ciphertext and the signed manifest are verified before serving plaintext. Corruption returns a storage error.
 
@@ -112,6 +265,7 @@ For an update, PUT raw bytes to /v1/objects/{object_id}. Then commit the returne
 | GET | /v1/operations/{operation_id} | Poll an owned operation |
 | GET | /v1/objects/{object_id} | Current metadata and ETag |
 | GET | /v1/objects/{object_id}/versions/{version_id}/content | Verified content |
+| POST | /v1/objects/{object_id}/versions/{version_id}/verify | Persist a verification observation |
 | GET | /health/live | Public liveness |
 | GET | /health/ready | Authenticated database binding check |
 | GET | /docs | OpenAPI documentation |
@@ -150,7 +304,7 @@ Tests exercise fresh CLI processes, zero-length and multi-chunk inputs, immutabl
 
 ## Start the PostgreSQL development catalog
 
-Use Docker Desktop in Linux-container mode. On a fresh volume Compose applies migrations 001 through 004. It binds PostgreSQL to loopback port 55432. Set DSE_PG_PORT before startup to select another port and use that port in PGPORT below.
+Use Docker Desktop in Linux-container mode. On a fresh volume Compose applies migrations 001 through 008. It binds PostgreSQL to loopback port 55432. Set DSE_PG_PORT before startup to select another port and use that port in PGPORT below.
 
 ```powershell
 $env:DSE_PG_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'Development database password' -AsSecureString)).Password
@@ -214,6 +368,8 @@ Version 0.3.0 passed all 21 tests on Windows with PostgreSQL 18.1, FastAPI 0.165
 
 Version 0.4.0 passed all 25 tests against PostgreSQL 18.1 on Windows after applying migration 004 to the existing 0.3.0 catalog. The new cases cover durable request replay after recreating the API, execution through the worker CLI, competing lease claims, transient retry scheduling, permission revocation, corruption, retry exhaustion, stale-worker fencing, and rollback of a completion transaction before COMMIT. Recovery tests check that the outbox contains exactly one event for the recovered version. Lease expiry is advanced through the disposable test administrator to keep the suite fast.
 
+Version 0.5.0 passed all 28 tests against PostgreSQL 18.1 on Windows after applying migration 005 to the existing 0.4.0 catalog. Tests exercised the reconciliation CLI, persisted health observations, missing and corrupt chunks, detection of another storage root, pagination, namespace filtering, preservation of uncommitted candidates and active staging files, and the authenticated verify endpoint including cross-tenant denial. Compose configuration validated. Container execution is pending.
+
 The live test removes its temporary login binding before dropping the login. Its uniquely named tenant and committed records remain available for inspection in the disposable test database.
 
 ## Storage and format
@@ -224,4 +380,10 @@ The live test removes its temporary login binding before dropping the login. Its
 - Each version directory contains a signed manifest, a wrapped-key envelope, and ciphertext chunks. The manifest embeds no storage paths. The development envelope uses AES key wrap. A keyring is the local root of trust. The default limit is 4,096 chunks (16 GiB); tests cover up to 8 MiB plus 13 bytes.
 - Sealing publishes a completed staging directory by same-volume rename. Restore writes plaintext to a temporary file in the destination directory, verifies all chunks, and publishes only upon success. Use a private restore directory. An abrupt process kill can leave a staging directory or a temporary plaintext file. The current release has no startup reconciliation. POSIX restore requires a filesystem supporting hard links. Directory fsync runs on POSIX; Windows power-loss durability has not been qualified.
 
-The full API contract, managed key service, reconciliation of uncommitted capsules, and external storage adapters are future milestones.
+The full API contract, managed key service, automatic cleanup and replica repair, and external storage adapters are future milestones.
+
+Version 0.6.0 passed all 32 tests on Linux against PostgreSQL 18.6, including a fresh application of migrations 001 through 006. Replica tests covered byte-identical copying, CLI configuration, repeated registration, interrupted copying, retry after catalog registration failure, removal of approved roots, read-only permission denial, and API download fallback after primary loss. Damaged replicas produced a storage error. The test database was stopped after verification. Container execution and this release on Windows remain unverified.
+
+Version 0.7.0 passed 37 tests on Linux against PostgreSQL 18.6, including fresh migrations 001 through 007, repair interruption/resumption, evidence preservation, concurrent API downloads during repair, complete-primary reconstruction, permission denial, lock contention, and retry after a database audit failure. Windows and Docker execution remain unverified.
+
+Version 0.8.0 passed 48 tests on Linux with PostgreSQL 18.6. Tests cover interrupted HTTP bodies over loopback, restart after a worker process exits before database commit, competing writers, duplicate and conflicting chunks, optional whole-file SHA-256, revoked permission, stale parents, cancellation, bounds, corruption, and cleanup failure. Migration 008 also retained both existing versions in a populated 0.7 test catalog. Windows and Docker execution of this release remain unverified.

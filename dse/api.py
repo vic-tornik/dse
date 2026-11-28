@@ -2,17 +2,19 @@
 import asyncio
 from contextlib import asynccontextmanager
 import os
+import re
 from pathlib import Path
 import shutil
 import tempfile
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
-from . import capsule, catalog, dcf, operations
+from . import capsule, catalog, dcf, operations, reconcile, replicas, uploads
 from .access import Settings
 
 
@@ -20,7 +22,7 @@ def create_app(settings=None):
     settings = settings or Settings.load(os.environ["DSE_API_CONFIG"])
     settings.store.mkdir(mode=0o700, parents=True, exist_ok=True)
     settings.temporary.mkdir(mode=0o700, parents=True, exist_ok=True)
-    app = FastAPI(title="DSE Local Service", version="0.4.0")
+    app = FastAPI(title="DSE Local Service", version="0.8.0")
     bearer = HTTPBearer(auto_error=False)
     transfers = asyncio.Semaphore(settings.max_active_transfers)
 
@@ -66,7 +68,11 @@ def create_app(settings=None):
             manifest = capsule.verified_manifest(store_for(principal) / ver, ver, principal.keyring, obj)
         except FileNotFoundError as exc:
             raise HTTPException(404, "Sealed version unavailable") from exc
+        except (dcf.InvalidData, KeyError, TypeError, RecursionError) as exc:
+            raise HTTPException(503, "Sealed version failed verification") from exc
         authorize(principal, "write", manifest["namespace"])
+        if "dse.upload_id" in manifest["extensions"]:
+            raise HTTPException(409, "Use the upload session to publish this version")
         return manifest
 
     def lookup(principal, obj, version=None):
@@ -81,6 +87,10 @@ def create_app(settings=None):
             raise HTTPException(429, "Transfer limit reached", headers={"Retry-After": "1"})
         async with transfers:
             yield
+
+    @app.exception_handler(ClientDisconnect)
+    async def incomplete_request(request, exc):
+        return JSONResponse({"detail": "Request body interrupted"}, status_code=400)
 
     @app.exception_handler(ValueError)
     async def catalog_error(request, exc):
@@ -124,6 +134,107 @@ def create_app(settings=None):
                 result = await run_in_threadpool(capsule.seal, source, store_for(principal),
                                                  principal.keyring, namespace, obj)
         return JSONResponse({**result, "state": "SEALED"}, status_code=201)
+
+    @app.post("/v1/uploads", status_code=201, summary="Open or resume an encrypted upload session")
+    def begin_upload(total_bytes: int, idempotency_key: str = Header(),
+                     upload_sha256: str | None = Header(default=None),
+                     object_id: UUID | None = None, namespace: str | None = None,
+                     if_match: str | None = Header(default=None),
+                     if_none_match: str | None = Header(default=None), principal=Depends(authenticate)):
+        if "write" not in principal.actions:
+            raise HTTPException(403, "Operation denied")
+        key = identifier(idempotency_key)
+        if upload_sha256 is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", upload_sha256):
+            raise HTTPException(422, "Upload-SHA256 must contain 64 hexadecimal digits")
+        checksum = bytes.fromhex(upload_sha256) if upload_sha256 is not None else None
+        if total_bytes < 0:
+            raise HTTPException(422, "Negative upload length")
+        if total_bytes > settings.max_upload_bytes:
+            raise HTTPException(413, "Upload exceeds byte limit")
+        expected = expected_parent(if_match, if_none_match)
+        obj = identifier(object_id) if object_id is not None else None
+        parent = None if expected == "none" else expected
+        if (obj is None) != (parent is None):
+            raise HTTPException(400, "Use If-None-Match for creation or an object ID and If-Match for update")
+        if obj is not None:
+            existing_ns = lookup(principal, obj)["manifest"]["namespace"]
+            authorize(principal, "write", existing_ns)
+            if namespace is not None and namespace != existing_ns:
+                raise HTTPException(409, "Object namespace differs")
+            namespace = existing_ns
+        elif namespace is None:
+            namespace = "default"
+        authorize(principal, "write", namespace)
+        try:
+            sid = uploads.begin(principal, key, obj, parent, namespace, total_bytes, checksum)
+        except catalog.IdempotencyConflict as exc:
+            raise HTTPException(409, "Session key reused with different inputs") from exc
+        except catalog.SessionLimit as exc:
+            raise HTTPException(429, "Active upload session limit reached") from exc
+        return JSONResponse(uploads.get(principal, sid), status_code=201,
+                            headers={"Location": "/v1/uploads/" + sid})
+
+    def owned_upload(principal, sid):
+        if "write" not in principal.actions:
+            raise HTTPException(403, "Operation denied")
+        session = uploads.get(principal, sid)
+        if session is None:
+            raise HTTPException(404, "Upload unavailable")
+        authorize(principal, "write", session["namespace"])
+        return session
+
+    @app.get("/v1/uploads/{upload_id}")
+    def upload_status(upload_id: UUID, principal=Depends(authenticate)):
+        return owned_upload(principal, identifier(upload_id))
+
+    @app.put("/v1/uploads/{upload_id}/chunks/{index}", status_code=204,
+             summary="Write or replay one fixed-size upload chunk", response_class=Response,
+             openapi_extra={"requestBody": {"required": True, "content": {
+                 "application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}})
+    async def upload_chunk(upload_id: UUID, index: int, request: Request, principal=Depends(authenticate)):
+        sid = identifier(upload_id)
+        async with transfer():
+            session = await run_in_threadpool(owned_upload, principal, sid)
+            if session["state"] != "OPEN":
+                raise HTTPException(409, "Upload is closed")
+            try:
+                size = uploads.chunk_size(session, index)
+            except IndexError as exc:
+                raise HTTPException(422, "Chunk index outside session") from exc
+            if request.headers.get("content-type", "").partition(";")[0].lower() != "application/octet-stream":
+                raise HTTPException(415, "Send application/octet-stream")
+            length = request.headers.get("content-length")
+            if length is not None and length != str(size):
+                raise HTTPException(422, "Chunk length differs from expected size")
+            body = bytearray()
+            async for block in request.stream():
+                if len(body) + len(block) > size:
+                    raise HTTPException(413, "Chunk exceeds expected size")
+                body.extend(block)
+            if len(body) != size:
+                raise HTTPException(422, "Chunk is incomplete")
+            try:
+                await run_in_threadpool(uploads.put, principal, session, index, bytes(body))
+            except catalog.Conflict as exc:
+                raise HTTPException(409, str(exc)) from exc
+        return Response(status_code=204)
+
+    def transition_upload(principal, sid, cancel=False):
+        owned_upload(principal, sid)
+        try:
+            state = uploads.request(principal, sid, cancel=cancel)
+        except catalog.Conflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return JSONResponse({"id": sid, "state": state}, status_code=202 if state == "READY" else 200,
+                            headers={"Location": "/v1/uploads/" + sid})
+
+    @app.post("/v1/uploads/{upload_id}/complete", status_code=202)
+    def complete_upload(upload_id: UUID, principal=Depends(authenticate)):
+        return transition_upload(principal, identifier(upload_id))
+
+    @app.delete("/v1/uploads/{upload_id}")
+    def cancel_upload(upload_id: UUID, principal=Depends(authenticate)):
+        return transition_upload(principal, identifier(upload_id), cancel=True)
 
     @app.post("/v1/objects", summary="Seal a new object without publishing it",
               openapi_extra={"requestBody": {"required": True, "content": {
@@ -202,6 +313,16 @@ def create_app(settings=None):
                              "namespace": manifest["namespace"], "bytes": int(manifest["media"]["logical_size"]),
                              "ordinal": record["ordinal"]}, headers={"ETag": '"' + manifest["version_id"] + '"'})
 
+    @app.post("/v1/objects/{object_id}/versions/{version_id}/verify")
+    async def verify_version(object_id: UUID, version_id: UUID, principal=Depends(authenticate)):
+        obj, ver = identifier(object_id), identifier(version_id)
+        async with transfer():
+            record = await run_in_threadpool(metadata, principal, obj, ver)
+            manifest = record["manifest"]
+            check = {"object_id": obj, "version_id": ver, "namespace": manifest["namespace"],
+                     "store_root": record["store_root"], "manifest_digest": record["manifest_digest"]}
+            return await run_in_threadpool(reconcile.verify, settings, principal, check)
+
     @app.get("/v1/objects/{object_id}/versions/{version_id}/content")
     async def content(object_id: UUID, version_id: UUID, principal=Depends(authenticate)):
         obj, ver = identifier(object_id), identifier(version_id)
@@ -211,19 +332,15 @@ def create_app(settings=None):
         folder = None
         try:
             record = await run_in_threadpool(metadata, principal, obj, ver)
-            store = store_for(principal)
-            if Path(record["store_root"]).resolve() != store.resolve():
-                raise HTTPException(503, "Placement unavailable on this server")
             folder = Path(tempfile.mkdtemp(dir=settings.temporary))
             destination = folder / "content"
-            local = await run_in_threadpool(capsule.verified_manifest, store / ver, ver, principal.keyring, obj)
-            if dcf.digest(dcf.canonical(local)).hex() != record["manifest_digest"]:
-                raise dcf.InvalidData("Catalog manifest mismatch")
-            await run_in_threadpool(capsule.recover, store, principal.keyring, obj, ver, destination)
+            await run_in_threadpool(replicas.restore, settings, principal, obj, ver, record, destination)
         except BaseException:
-            if folder is not None:
-                shutil.rmtree(folder)
-            transfers.release()
+            try:
+                if folder is not None:
+                    shutil.rmtree(folder)
+            finally:
+                transfers.release()
             raise
         return TemporaryDownload(destination, folder, transfers.release,
                                  headers={"ETag": '"' + ver + '"', "Cache-Control": "no-store",

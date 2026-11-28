@@ -143,6 +143,9 @@ class ApiPostgresTests(unittest.TestCase):
         self.assertEqual(commit(first, {"If-None-Match": "*"}).json()["ordinal"], 1)
         response = client.get(content_url, headers=headers)
         self.assertEqual(response.content, b"first")
+        verified = client.post(content_url.removesuffix("/content") + "/verify", headers=headers)
+        self.assertEqual(verified.status_code, 200, verified.text)
+        self.assertEqual(verified.json()["state"], "VERIFIED")
         self.assertEqual(response.headers["etag"], '"' + ver + '"')
         self.assertEqual(list(settings.temporary.iterdir()), [])
         metadata = client.get("/v1/objects/" + obj, headers=headers)
@@ -151,6 +154,7 @@ class ApiPostgresTests(unittest.TestCase):
         other = {"Authorization": "Bearer " + tokens[1]}
         self.assertEqual(client.get("/v1/objects/" + obj, headers=other).status_code, 404)
         self.assertEqual(client.get(content_url, headers=other).status_code, 404)
+        self.assertEqual(client.post(content_url.removesuffix("/content") + "/verify", headers=other).status_code, 404)
         self.assertEqual(client.post(f"/v1/objects/{obj}/versions/{ver}/commit",
                                     headers={**other, "If-None-Match": "*"}).status_code, 404)
         self.assertEqual(client.post("/v1/objects?namespace=denied", content=b"x",
@@ -168,6 +172,8 @@ class ApiPostgresTests(unittest.TestCase):
         (directory / "chunks/00000000.bin").write_bytes(b"corrupt")
         response = client.get(content_url, headers=headers)
         self.assertEqual(response.status_code, 503)
+        self.assertEqual(client.post(content_url.removesuffix("/content") + "/verify",
+                                     headers=headers).json()["state"], "CORRUPT")
         self.assertNotIn(b"first", response.content)
         self.assertEqual(list(settings.temporary.iterdir()), [])
         self.check_http_factory(base, settings, principals[0], tokens[0], obj, second["version_id"])

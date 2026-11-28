@@ -13,6 +13,10 @@ services:
       - ./migrations/002_commit.sql:/docker-entrypoint-initdb.d/002_commit.sql:ro
       - ./migrations/003_reads.sql:/docker-entrypoint-initdb.d/003_reads.sql:ro
       - ./migrations/004_operations.sql:/docker-entrypoint-initdb.d/004_operations.sql:ro
+      - ./migrations/005_verification.sql:/docker-entrypoint-initdb.d/005_verification.sql:ro
+      - ./migrations/006_replicas.sql:/docker-entrypoint-initdb.d/006_replicas.sql:ro
+      - ./migrations/007_repairs.sql:/docker-entrypoint-initdb.d/007_repairs.sql:ro
+      - ./migrations/008_uploads.sql:/docker-entrypoint-initdb.d/008_uploads.sql:ro
       - ./tests/catalog.sql:/checks/catalog.sql:ro
       - ./migrations/provision_client.psql:/checks/provision_client.psql:ro
     healthcheck:
