@@ -22,7 +22,7 @@ def create_app(settings=None):
     settings = settings or Settings.load(os.environ["DSE_API_CONFIG"])
     settings.store.mkdir(mode=0o700, parents=True, exist_ok=True)
     settings.temporary.mkdir(mode=0o700, parents=True, exist_ok=True)
-    app = FastAPI(title="DSE Local Service", version="0.8.0")
+    app = FastAPI(title="DSE Local Service", version="0.9.0")
     bearer = HTTPBearer(auto_error=False)
     transfers = asyncio.Semaphore(settings.max_active_transfers)
 

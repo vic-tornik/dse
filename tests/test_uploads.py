@@ -273,3 +273,39 @@ worker.main(["--once"])
             thread.join(timeout=10)
         self.assertFalse(thread.is_alive())
         self.assertEqual(self.client.get(path).json()["received"], [0])
+
+    def test_expiry_deletes_only_stale_open_chunks(self):
+        old, old_path = self.session(1)
+        self.assertEqual(self.put(old_path, 0, b"x").status_code, 204)
+        ready, ready_path = self.stage(b"pending publication")
+        fresh, fresh_path = self.session(1)
+        locked, locked_path = self.session(1)
+        self.admin.execute("UPDATE dse.uploads SET last_activity=clock_timestamp()-interval '2 hours' "
+                           "WHERE id IN (%s,%s,%s,%s)", (old["id"], ready["id"], fresh["id"], locked["id"]))
+        self.assertEqual(self.put(fresh_path, 0, b"y").status_code, 204)
+        with self.admin.transaction():
+            self.admin.execute("SELECT id FROM dse.uploads WHERE id=%s FOR UPDATE", (locked["id"],))
+            self.assertEqual(uploads.expire_idle(self.principal, 1), 1)
+            self.assertEqual(self.client.get(locked_path).json()["state"], "OPEN")
+        self.assertEqual(self.client.get(old_path).json()["state"], "EXPIRED")
+        self.assertEqual(self.client.get(old_path).json()["error_code"], "UPLOAD_EXPIRED")
+        self.assertEqual(self.stored_chunks(old), [])
+        self.assertEqual(self.client.get(ready_path).json()["state"], "READY")
+        self.assertEqual(self.client.get(fresh_path).json()["state"], "OPEN")
+        self.assertEqual(uploads.expire_idle(self.principal, 1), 1)
+
+    def test_worker_entrypoint_applies_configured_expiry(self):
+        import json
+        session, path = self.session(1)
+        self.assertEqual(self.put(path, 0, b"x").status_code, 204)
+        self.admin.execute("UPDATE dse.uploads SET last_activity=clock_timestamp()-interval '2 hours' "
+                           "WHERE id=%s", (session["id"],))
+        config = json.loads(self.config.read_text())
+        config["upload_idle_hours"] = 1
+        self.config.write_text(json.dumps(config))
+        env = dict(os.environ, DSE_API_CONFIG=str(self.config), DSE_JOB_TEST_DSN=self.principal.dsn)
+        run = subprocess.run([sys.executable, "-m", "dse.worker", "--once"], env=env,
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.client.get(path).json()["state"], "EXPIRED")
+        self.assertEqual(self.stored_chunks(session), [])

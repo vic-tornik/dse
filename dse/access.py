@@ -5,8 +5,12 @@ import hmac
 import os
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING
 
 from . import dcf, keys
+
+if TYPE_CHECKING:
+    from .discord_transport import DiscordTarget
 
 
 @dataclass(frozen=True)
@@ -30,6 +34,8 @@ class Settings:
     max_upload_bytes: int = 64 * 1024 * 1024
     max_active_transfers: int = 2
     replica_roots: tuple[Path, ...] = ()
+    discord: "DiscordTarget | None" = None
+    upload_idle_hours: int | None = None
 
     @classmethod
     def load(cls, path):
@@ -81,7 +87,15 @@ class Settings:
             if any(root == other or root in other.parents or other in root.parents
                    for other in roots[index + 1:]):
                 raise ValueError("Storage roots must be separate")
-        return cls(store, temporary, tuple(principals), limit, active, replicas)
+        discord = None
+        if "discord_replica" in data:
+            from .discord_transport import DiscordTarget
+            target = data["discord_replica"]
+            discord = DiscordTarget(target["channel_id"], target["bot_id"], os.environ[target["token_env"]])
+        idle_hours = data.get("upload_idle_hours")
+        if idle_hours is not None and (type(idle_hours) is not int or not 1 <= idle_hours <= 720):
+            raise ValueError("Upload idle expiry must be between 1 and 720 hours")
+        return cls(store, temporary, tuple(principals), limit, active, replicas, discord, idle_hours)
 
     def authenticate(self, token):
         digest = hashlib.sha256(token.encode()).hexdigest()

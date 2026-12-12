@@ -1,8 +1,51 @@
-# DSE Foundation 0.8.0
+# DSE Foundation 0.9.0
 
 DSE seals a binary file into an encrypted local capsule. The optional PostgreSQL catalog (Atlas) records which version is current. A local operator can restore any sealed version by ID. Existing 0.1.0 capsules can be committed directly.
 
 Version 0.3.0 adds a FastAPI service with scoped application credentials, authenticated uploads, conditional version commits, metadata reads, and verified downloads.
+
+## Upgrade from 0.8.x
+
+Apply migrations 009 and 010 in order once as the database administrator before starting the updated API and worker. Keep the existing catalog volume, store and keyring. On a fresh Compose volume all ten migrations run during database initialization.
+
+```powershell
+Get-Content -Raw migrations/009_discord_replicas.sql | docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse
+Get-Content -Raw migrations/010_upload_expiry.sql | docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse
+```
+
+In Bash, use the same Compose command with `< migrations/009_discord_replicas.sql` and then with `< migrations/010_upload_expiry.sql`.
+
+## Optional Discord replica
+
+DSE supports one explicitly configured private channel as a fallback for small committed versions. The operator creates each copy through the CLI. DSE keeps the catalog and primary storage on your own infrastructure. Use a private text channel you administer and a dedicated Discord bot with View Channel, Send Messages, Attach Files and Read Message History. Use the [Discord application documentation](https://docs.discord.com/developers/resources/message) and review the [Developer Policy](https://support-dev.discord.com/hc/en-us/articles/8563934450327-Discord-Developer-Policy) before enabling the integration.
+
+Merge this into the existing API configuration. Set the named environment variable from your secret store for the CLI and the API process. Replace the example IDs with the private channel ID and bot user ID.
+
+```json
+{
+  "discord_replica": {
+    "channel_id": "123456789012345678",
+    "bot_id": "234567890123456789",
+    "token_env": "DSE_DISCORD_BOT_TOKEN"
+  }
+}
+```
+
+Install the `api` extra on the server or the `discord` extra for CLI-only use. Use a principal with read and write access to the committed version's namespace.
+
+```powershell
+python -m dse.discord_replica --principal local-app --object $objectId --version $versionId
+```
+
+A single attachment contains an AES-256-GCM encrypted bundle. The manifest, key envelope and ciphertext chunks are all inside it. The attachment including metadata and encryption overhead can be at most 8 MiB. The catalog stores the message and attachment IDs and SHA-256. On each fallback read, DSE obtains a fresh signed attachment URL from the approved bot's message. The bot token is sent only to the Discord API. DSE checks the downloaded digest, authenticates the outer bundle and verifies the DCF content against the committed manifest before serving it. Discord can still observe when uploads occur and the attachment size.
+
+The command records a reservation before posting and saves the Discord message ID before attempting verification. Run the same command if verification was interrupted. If the message creation response was lost before the ID was saved, locate the original bot message in the private channel and rerun with `--message-id ID`. The command checks the bot, channel and exact reserved bytes before adopting it. A pending reservation with no recoverable message requires operator review. A definite rate-limit rejection includes Discord's retry delay when available and releases the reservation.
+
+Local copies are tried first. Removing `discord_replica` from the configuration and restarting the API disables fallback. Keep local backups and the tenant keyring. An expired permission, deleted Discord message or provider outage can make the remote copy unavailable. Primary verification and the local replica repair command remain scoped to local storage. Live Discord testing requires a permitted bot, channel and network route.
+
+## Optional upload expiry
+
+Set `"upload_idle_hours": 24` in the service configuration to expire abandoned OPEN upload sessions after 24 hours without a newly accepted chunk. The worker checks once per minute. The allowed range is 1 to 720 hours. The worker records EXPIRED and removes encrypted staging rows in the same transaction. READY sessions continue through publication. Repeating an expired session's creation request returns the existing receipt. Use a new idempotency key to open a fresh session. Existing sessions start their expiry clock at migration 010. Omitting this setting keeps explicit cancellation as the expiration mechanism.
 
 ## Resumable uploads
 
@@ -14,7 +57,7 @@ Version 0.8.0 lets a client upload fixed-size chunks in any order, reconnect, an
 docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse < migrations/008_uploads.sql
 ```
 
-For PowerShell, use `Get-Content -Raw migrations/008_uploads.sql | docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse`. A fresh Compose volume applies migrations 001 through 008 automatically. Run the API and `python -m dse.worker` with the same configuration, keyring and absolute storage path.
+For PowerShell, use `Get-Content -Raw migrations/008_uploads.sql | docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse`. A fresh Compose volume applies migrations 001 through 010 automatically. Run the API and `python -m dse.worker` with the same configuration, keyring and absolute storage path.
 
 | Request | Behavior |
 |---|---|
@@ -61,13 +104,13 @@ with httpx.Client(base_url="http://127.0.0.1:8000", headers=headers, timeout=60)
 
 A COMMITTED status includes the IDs for the existing version content and verify routes. CHECKSUM_MISMATCH means the assembled bytes differed from the digest supplied at creation. VERSION_CONFLICT means another commit changed the parent. Both end the session. Use a new key for a corrected upload.
 
-**Capacity and recovery.** The default per-upload cap is 64 MiB. Each principal can have eight OPEN or READY sessions. PostgreSQL stores encrypted staging data, so budget for active uploads, WAL and backups as well as the final filesystem copy. The service deletes staging rows on commit, cancellation or terminal failure. PostgreSQL manages space reuse through vacuum. Abandoned OPEN sessions require explicit cancellation. Keep the tenant keyring available throughout a session.
+**Capacity and recovery.** The default per-upload cap is 64 MiB. Each principal can have eight OPEN or READY sessions. PostgreSQL stores encrypted staging data, so budget for active uploads, WAL and backups as well as the final filesystem copy. The service deletes staging rows on commit, cancellation or terminal failure. PostgreSQL manages space reuse through vacuum. Set the worker idle expiry above or cancel abandoned OPEN sessions explicitly. Keep the tenant keyring available throughout a session.
 
 The worker holds a session row lock during verification and commit. Other workers skip the locked session. If the process exits, PostgreSQL rolls back and releases the lock when its connection closes. A retry can adopt a fully verified capsule whose signed manifest identifies the same session. The version, head, outbox event, session receipt and staging cleanup commit together. Recoverable storage errors back off and can be retried up to five attempts. An OS crash can leave filesystem staging directories, and a stale parent can leave a sealed candidate. The inventory command reports these for operator review.
 
 ## Repair a damaged primary
 
-Version 0.7.0 adds on-demand primary repair from an approved, registered local replica. Apply migration 007 once to a 0.6.x catalog. Fresh volumes apply migrations 001 through 008.
+Version 0.7.0 adds on-demand primary repair from an approved, registered local replica. Apply migration 007 once to a 0.6.x catalog. Fresh volumes apply migrations 001 through 010.
 
 ```powershell
 docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse -f /docker-entrypoint-initdb.d/007_repairs.sql
@@ -89,7 +132,7 @@ Retain the evidence and journals until an operator has reviewed them. Inventory 
 
 ## Verified local replicas and download fallback
 
-Version 0.6.0 adds approved local replica roots, verified ciphertext copying and API download fallback. Apply migration 006 once to a 0.5.x catalog. Fresh volumes apply migrations 001 through 008.
+Version 0.6.0 adds approved local replica roots, verified ciphertext copying and API download fallback. Apply migration 006 once to a 0.5.x catalog. Fresh volumes apply migrations 001 through 010.
 
 ```powershell
 docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse -f /docker-entrypoint-initdb.d/006_replicas.sql
@@ -121,7 +164,7 @@ Primary verification and reconciliation continue reporting primary health. A wor
 
 ## Verify and reconcile local storage
 
-Version 0.5.0 adds on-demand reconciliation and persisted verification evidence. Apply migration 005 once to a 0.4.x catalog. Fresh Compose volumes apply migrations 001 through 008.
+Version 0.5.0 adds on-demand reconciliation and persisted verification evidence. Apply migration 005 once to a 0.4.x catalog. Fresh Compose volumes apply migrations 001 through 010.
 
 ```powershell
 docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse -f /docker-entrypoint-initdb.d/005_verification.sql
@@ -159,7 +202,7 @@ Reconciliation preserves payloads, version heads and queued operations. It recor
 
 ## Durable commit operations
 
-Version 0.4.0 adds a PostgreSQL commit queue, expiring worker leases, bounded retries, operation status and a transactional event outbox. Existing 0.3.x databases need migrations 004 through 008 once in numerical order.
+Version 0.4.0 adds a PostgreSQL commit queue, expiring worker leases, bounded retries, operation status and a transactional event outbox. Existing 0.3.x databases need migrations 004 through 010 once in numerical order.
 
 ```powershell
 docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U dse_owner -d dse -f /docker-entrypoint-initdb.d/004_operations.sql
@@ -202,7 +245,7 @@ This queue commits already sealed local capsules. The upload-session workflow ab
 
 ## Run the authenticated local API
 
-Complete the keyring and PostgreSQL provisioning steps below first. A fresh database applies migrations 001 through 008. For an existing database, apply each missing migration once in numerical order.
+Complete the keyring and PostgreSQL provisioning steps below first. A fresh database applies migrations 001 through 010. For an existing database, apply each missing migration once in numerical order.
 
 ```powershell
 $python = '.\.venv\Scripts\python.exe'
@@ -304,7 +347,7 @@ Tests exercise fresh CLI processes, zero-length and multi-chunk inputs, immutabl
 
 ## Start the PostgreSQL development catalog
 
-Use Docker Desktop in Linux-container mode. On a fresh volume Compose applies migrations 001 through 008. It binds PostgreSQL to loopback port 55432. Set DSE_PG_PORT before startup to select another port and use that port in PGPORT below.
+Use Docker Desktop in Linux-container mode. On a fresh volume Compose applies migrations 001 through 010. It binds PostgreSQL to loopback port 55432. Set DSE_PG_PORT before startup to select another port and use that port in PGPORT below.
 
 ```powershell
 $env:DSE_PG_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'Development database password' -AsSecureString)).Password
@@ -380,10 +423,12 @@ The live test removes its temporary login binding before dropping the login. Its
 - Each version directory contains a signed manifest, a wrapped-key envelope, and ciphertext chunks. The manifest embeds no storage paths. The development envelope uses AES key wrap. A keyring is the local root of trust. The default limit is 4,096 chunks (16 GiB); tests cover up to 8 MiB plus 13 bytes.
 - Sealing publishes a completed staging directory by same-volume rename. Restore writes plaintext to a temporary file in the destination directory, verifies all chunks, and publishes only upon success. Use a private restore directory. An abrupt process kill can leave a staging directory or a temporary plaintext file. The current release has no startup reconciliation. POSIX restore requires a filesystem supporting hard links. Directory fsync runs on POSIX; Windows power-loss durability has not been qualified.
 
-The full API contract, managed key service, automatic cleanup and replica repair, and external storage adapters are future milestones.
+Managed keys, identity federation, automatic filesystem cleanup and replica repair, and additional storage providers are future milestones.
 
 Version 0.6.0 passed all 32 tests on Linux against PostgreSQL 18.6, including a fresh application of migrations 001 through 006. Replica tests covered byte-identical copying, CLI configuration, repeated registration, interrupted copying, retry after catalog registration failure, removal of approved roots, read-only permission denial, and API download fallback after primary loss. Damaged replicas produced a storage error. The test database was stopped after verification. Container execution and this release on Windows remain unverified.
 
 Version 0.7.0 passed 37 tests on Linux against PostgreSQL 18.6, including fresh migrations 001 through 007, repair interruption/resumption, evidence preservation, concurrent API downloads during repair, complete-primary reconstruction, permission denial, lock contention, and retry after a database audit failure. Windows and Docker execution remain unverified.
 
 Version 0.8.0 passed 48 tests on Linux with PostgreSQL 18.6. Tests cover interrupted HTTP bodies over loopback, restart after a worker process exits before database commit, competing writers, duplicate and conflicting chunks, optional whole-file SHA-256, revoked permission, stale parents, cancellation, bounds, corruption, and cleanup failure. Migration 008 also retained both existing versions in a populated 0.7 test catalog. Windows and Docker execution of this release remain unverified.
+
+Version 0.9.0 passed 58 tests on Linux with PostgreSQL 18.6. The suite exercised Discord transport with a simulated API and CDN and restored a version through the normal download route after local loss. It also covered corrupt attachment rejection, a lost create response, concurrent operator requests, rate-limit rejection, and expiry through the worker. The upgrade retained committed versions and an open upload with staged ciphertext. Live Discord, Windows and Docker execution need separate verification.

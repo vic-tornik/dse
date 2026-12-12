@@ -41,6 +41,9 @@ def restore(settings, principal, obj, ver, record, destination):
             if destination.exists():
                 # A destination created by a successful restore is never replaced.
                 raise
+    if settings.discord is not None:
+        from . import discord_replica
+        return discord_replica.restore(settings, principal, obj, ver, record, destination)
     raise dcf.InvalidData("No approved verified copy available")
 
 

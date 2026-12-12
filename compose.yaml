@@ -17,6 +17,8 @@ services:
       - ./migrations/006_replicas.sql:/docker-entrypoint-initdb.d/006_replicas.sql:ro
       - ./migrations/007_repairs.sql:/docker-entrypoint-initdb.d/007_repairs.sql:ro
       - ./migrations/008_uploads.sql:/docker-entrypoint-initdb.d/008_uploads.sql:ro
+      - ./migrations/009_discord_replicas.sql:/docker-entrypoint-initdb.d/009_discord_replicas.sql:ro
+      - ./migrations/010_upload_expiry.sql:/docker-entrypoint-initdb.d/010_upload_expiry.sql:ro
       - ./tests/catalog.sql:/checks/catalog.sql:ro
       - ./migrations/provision_client.psql:/checks/provision_client.psql:ro
     healthcheck:

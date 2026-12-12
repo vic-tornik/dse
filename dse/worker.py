@@ -40,9 +40,13 @@ def main(argv=None):
     parser.add_argument("--lease-seconds", type=int, default=300, choices=range(5, 3601), metavar="5..3600")
     args = parser.parse_args(argv)
     try:
+        next_expiry_check = 0
         while True:
             settings = Settings.load(os.environ["DSE_API_CONFIG"])
             worked = False
+            check_expiry = settings.upload_idle_hours is not None and time.monotonic() >= next_expiry_check
+            if check_expiry:
+                next_expiry_check = time.monotonic() + 60
             for principal in settings.principals:
                 try:
                     if process_one(settings, principal, args.lease_seconds):
@@ -57,6 +61,14 @@ def main(argv=None):
                     print("DSE worker database unavailable. Retrying.", file=sys.stderr)
                     if args.once:
                         return 1
+            if check_expiry:
+                for principal in settings.principals:
+                    try:
+                        uploads.expire_idle(principal, settings.upload_idle_hours)
+                    except (ValueError, OSError):
+                        print("DSE upload expiry check failed. Retrying.", file=sys.stderr)
+                        if args.once:
+                            return 1
             if args.once:
                 return 0
             if not worked:

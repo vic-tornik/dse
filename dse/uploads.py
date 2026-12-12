@@ -32,6 +32,11 @@ def request(principal, sid, *, cancel=False):
                           (*identity(principal), sid, cancel), dsn=principal.dsn)
 
 
+def expire_idle(principal, hours):
+    return catalog._query("SELECT dse.expire_uploads(%s,%s,%s,%s)", (*identity(principal), hours),
+                          dsn=principal.dsn)
+
+
 def chunk_size(session, index):
     if not 0 <= index < session["chunk_count"]:
         raise IndexError("Chunk index outside session")
