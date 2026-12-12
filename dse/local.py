@@ -1,5 +1,6 @@
 """Filesystem primitives for publishing verified immutable development capsules."""
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 from .dcf import InvalidData, digest
@@ -19,6 +20,23 @@ def write_file(path, data):
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
+
+
+@contextmanager
+def exclusive_lock(path):
+    """A local process lock released by the OS when its owner exits."""
+    with path.open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            if stream.seek(0, os.SEEK_END) == 0:
+                stream.write(b"0")
+                stream.flush()
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
 class LocalChunks:
